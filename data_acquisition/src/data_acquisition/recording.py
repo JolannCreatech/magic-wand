@@ -8,7 +8,6 @@ import re
 import threading
 import time
 import unicodedata
-from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 
@@ -18,18 +17,12 @@ from .mpu import MpuSample
 DURATION_S = 2.0
 
 HEADER = [
-    "timestamp",
-    "t_s",
     "ax_z",
     "ay_z",
     "az_z",
     "gx_z",
     "gy_z",
     "gz_z",
-    "personne",
-    "classe",
-    "numero_echantillon",
-    "frequence_hz",
 ]
 
 
@@ -105,7 +98,6 @@ class CsvRecorder:
         self._writer = None
         self._samples: list[MpuSample] = []
         self._count = 0
-        self._t0: float | None = None
         self._last_written: float | None = None
         self._min_interval = 1.0 / freq_hz
         self._started: float | None = None
@@ -167,8 +159,6 @@ class CsvRecorder:
             ):
                 return
 
-            if self._t0 is None:
-                self._t0 = sample.timestamp
             self._last_written = sample.timestamp
             self._samples.append(sample)
             self._count += 1
@@ -199,7 +189,6 @@ class CsvRecorder:
             variance = sum((value - mean) ** 2 for value in values) / count
             stats.append((mean, math.sqrt(variance)))
 
-        t0 = self._t0 if self._t0 is not None else samples[0].timestamp
         for sample in samples:
             values = (
                 sample.ax,
@@ -213,21 +202,9 @@ class CsvRecorder:
                 (value - mean) / std if std > 0 else 0.0
                 for value, (mean, std) in zip(values, stats)
             ]
-            stamp = datetime.fromtimestamp(sample.timestamp).isoformat(
-                timespec="milliseconds"
-            )
             self._writer.writerow(
-                [
-                    stamp,
-                    f"{sample.timestamp - t0:.4f}",
-                    *(f"{value:.6f}" for value in normalized),
-                    self.personne,
-                    self.classe.value,
-                    self.numero_echantillon,
-                    self.freq_hz,
-                ]
+                [f"{value:.6f}" for value in normalized]
             )
-        self._file.flush()
 
     def stop(self) -> Path | None:
         """Normalise, écrit les lignes puis ferme le fichier."""

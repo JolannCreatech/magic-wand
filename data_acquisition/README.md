@@ -2,8 +2,9 @@
 
 Petite interface graphique (Tkinter) pour enregistrer des gestes MPU6050 en CSV.
 Chaque enregistrement dure 2 s à la fréquence choisie (100 Hz par défaut, soit
-200 échantillons) et contient les valeurs normalisées des 6 axes ainsi que les
-métadonnées. Chaque axe est normalisé sur la fenêtre : moyenne 0, variance 1.
+200 échantillons) et contient uniquement les valeurs normalisées des 6 axes.
+Chaque axe est normalisé sur la fenêtre : moyenne 0, variance 1. Le prénom, la
+classe et le numéro d'échantillon sont portés par le nom du fichier.
 
 L'interface affiche deux graphes temps réel (accéléromètre et gyroscope) : une
 case à cocher par axe (X, Y, Z) permet de l'afficher ou de le masquer. Un
@@ -44,16 +45,12 @@ uv run data-acquisition
 
 ## Format du CSV
 
+Le fichier ne contient que les 6 axes normalisés, sans aucune métadonnée.
+
 | Colonne | Contenu |
 | --- | --- |
-| `timestamp` | date/heure de réception (ISO 8601, millisecondes) |
-| `t_s` | temps relatif au début de l'enregistrement (s) |
 | `ax_z`, `ay_z`, `az_z` | accélération normalisée (z-score) |
 | `gx_z`, `gy_z`, `gz_z` | vitesse angulaire normalisée (z-score) |
-| `personne` | prénom saisi |
-| `classe` | classe du geste |
-| `numero_echantillon` | numéro de l'enregistrement (identique au nom de fichier) |
-| `frequence_hz` | fréquence d'échantillonnage cible |
 
 Chaque axe est normalisé séparément sur la fenêtre de 2 s : moyenne 0 et
 variance 1 (écart-type de population). Les valeurs sont donc des z-scores,
@@ -62,8 +59,8 @@ sans unité.
 Exemple :
 
 ```csv
-timestamp,t_s,ax_z,ay_z,az_z,gx_z,gy_z,gz_z,personne,classe,numero_echantillon,frequence_hz
-2026-12-09T14:30:12.345,0.0000,-0.421500,0.812300,-0.110400,0.032100,-0.945200,0.271800,jolann,cercle,1,100
+ax_z,ay_z,az_z,gx_z,gy_z,gz_z
+-0.421500,0.812300,-0.110400,0.032100,-0.945200,0.271800
 ```
 
 Le sketch `AI.ino` envoie une ligne CSV par échantillon à environ 100 Hz :
