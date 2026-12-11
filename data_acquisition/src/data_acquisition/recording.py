@@ -218,3 +218,22 @@ class CsvRecorder:
             self._writer = None
             self._samples.clear()
         return self.path
+
+    def abort(self) -> None:
+        """Ferme le fichier sans écrire les données et supprime le CSV partiel."""
+        with self._lock:
+            if self._file is not None:
+                try:
+                    self._file.close()
+                except OSError:
+                    pass
+                finally:
+                    self._file = None
+                    self._writer = None
+                    self._samples.clear()
+        path, self.path = self.path, None
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass

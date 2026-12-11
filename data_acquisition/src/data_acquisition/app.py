@@ -19,6 +19,11 @@ MAX_FREQ_HZ = 200
 RECORDING_TIMEOUT_S = 10.0
 PLOT_POINTS = 300
 
+# Enregistrement complet : N captures consécutives du même geste.
+BATCH_COUNT = 100
+BATCH_PAUSE_S = 2.0
+BATCH_BUTTON_TEXT = f"Enregistrement complet ({BATCH_COUNT} × {DURATION_S:g} s)"
+
 
 class AcquisitionApp:
     def __init__(self, root: tk.Tk) -> None:
@@ -37,6 +42,15 @@ class AcquisitionApp:
         self._rate_samples = 0
         self._history: deque[MpuSample] = deque(maxlen=PLOT_POINTS)
         self._last_plot_count = 0
+
+        # État de l'enregistrement complet (lot de BATCH_COUNT captures).
+        self._batch_active = False
+        self._batch_done = 0
+        self._batch_after_id: str | None = None
+        self._batch_pause_deadline = 0.0
+        self._batch_personne = ""
+        self._batch_classe = Classe.CERCLE
+        self._batch_freq_hz = 100
 
         self._build()
         self.refresh_ports()
@@ -213,10 +227,25 @@ class AcquisitionApp:
         )
         self.record_btn.grid(row=1, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
+        self.batch_btn = ttk.Button(
+            rec,
+            text=BATCH_BUTTON_TEXT,
+            command=self.toggle_batch_recording,
+            state="disabled",
+        )
+        self.batch_btn.grid(
+            row=1, column=2, columnspan=3, sticky="w", padx=(12, 0), pady=(12, 0)
+        )
+
         self.record_info_var = tk.StringVar(value="")
         ttk.Label(
             rec, textvariable=self.record_info_var, style="Status.TLabel"
-        ).grid(row=1, column=2, columnspan=5, sticky="w", padx=(12, 0), pady=(12, 0))
+        ).grid(row=2, column=0, columnspan=7, sticky="w", pady=(8, 0))
+
+        self.progress = ttk.Progressbar(
+            rec, orient="horizontal", mode="determinate", maximum=1.0
+        )
+        self.progress.grid(row=3, column=0, columnspan=7, sticky="ew", pady=(8, 0))
 
         self.status_var = tk.StringVar(value="Les fichiers CSV sont écrits dans le dossier data/.")
         self.status_label = ttk.Label(
@@ -253,6 +282,9 @@ class AcquisitionApp:
         self._last_plot_count = 0
         self.accel_plot.clear()
         self.gyro_plot.clear()
+
+    def _reset_progress(self) -> None:
+        self.progress.configure(value=0.0)
 
     # --------------------------------------------------------------- Ports
     def refresh_ports(self) -> None:
@@ -309,15 +341,17 @@ class AcquisitionApp:
         self.record_info_var.set("")
         self._reset_values()
         self._clear_plots()
+        self._reset_progress()
 
         self.connect_btn.configure(text="Déconnecter")
         self.port_combo.configure(state="disabled")
         self.baud_combo.configure(state="disabled")
         self.refresh_btn.configure(state="disabled")
-        self.record_btn.configure(state="normal")
+        self._unlock_recording_controls()
         self._set_status(f"Connecté à {port} — en attente de données…")
 
     def _disconnect(self) -> None:
+        self._cancel_batch()
         self._stop_recording()
 
         reader, self._reader = self._reader, None
@@ -329,8 +363,10 @@ class AcquisitionApp:
         self.baud_combo.configure(state="readonly")
         self.refresh_btn.configure(state="normal")
         self.record_btn.configure(state="disabled")
+        self.batch_btn.configure(state="disabled")
         self._reset_values()
         self._clear_plots()
+        self._reset_progress()
         self.record_info_var.set("")
         self._set_status("Déconnecté.")
 
@@ -391,43 +427,71 @@ class AcquisitionApp:
             self.value_vars["rate"].set(f"{self._rate:.0f}")
 
         if recorder is not None:
-            self.record_info_var.set(
-                f"{recorder.sample_count} / {recorder.target_samples} échantillons"
+            self.progress.configure(
+                value=min(1.0, recorder.sample_count / recorder.target_samples)
             )
+            if self._batch_active:
+                self.record_info_var.set(
+                    f"Capture {self._batch_done + 1} / {BATCH_COUNT} — "
+                    f"{recorder.sample_count} / {recorder.target_samples} "
+                    "échantillons"
+                )
+            else:
+                self.record_info_var.set(
+                    f"{recorder.sample_count} / {recorder.target_samples} "
+                    "échantillons"
+                )
             if recorder.is_complete:
                 self._stop_recording(completed=True)
             elif recorder.elapsed_s > RECORDING_TIMEOUT_S:
-                self._stop_recording()
-                self._set_status(
-                    f"Acquisition incomplète : {recorder.sample_count} / "
-                    f"{recorder.target_samples} échantillons reçus. "
-                    "Vérifie la connexion et la fréquence.",
-                    error=True,
-                )
+                self._stop_recording(timed_out=True)
 
         if error is not None:
             self._disconnect()
             self._set_status(f"Connexion perdue : {error}", error=True)
 
     # ------------------------------------------------------- Enregistrement
-    def toggle_recording(self) -> None:
-        if self._recorder is not None:
-            self._stop_recording()
-        else:
-            self._start_recording()
+    def _set_inputs_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        self.prenom_entry.configure(state=state)
+        self.classe_combo.configure(state="readonly" if enabled else "disabled")
+        self.freq_combo.configure(state=state)
 
-    def _start_recording(self) -> None:
+    def _lock_recording_controls(self, batch: bool) -> None:
+        self._set_inputs_enabled(False)
+        self.record_btn.configure(
+            text="■ Arrêter", state="disabled" if batch else "normal"
+        )
+        self.batch_btn.configure(
+            text="■ Arrêter le lot" if batch else BATCH_BUTTON_TEXT,
+            state="normal" if batch else "disabled",
+        )
+
+    def _unlock_recording_controls(self) -> None:
+        self._set_inputs_enabled(True)
+        state = "normal" if self._reader is not None else "disabled"
+        self.record_btn.configure(
+            text=f"● Enregistrer ({DURATION_S:g} s)", state=state
+        )
+        self.batch_btn.configure(text=BATCH_BUTTON_TEXT, state=state)
+
+    def _validated_inputs(self) -> tuple[str, Classe, int] | None:
         if self._reader is None:
             self._set_status("Connecte la carte avant d'enregistrer.", error=True)
-            return
+            return None
 
         personne = self.prenom_var.get().strip()
         if not personne:
-            self._set_status(
-                "Renseigne le prénom avant d'enregistrer.", error=True
-            )
+            self._set_status("Renseigne le prénom avant d'enregistrer.", error=True)
             self.prenom_entry.focus_set()
-            return
+            return None
+
+        try:
+            classe = Classe(self.classe_var.get())
+        except ValueError:
+            self._set_status("Choisis une classe de geste valide.", error=True)
+            self.classe_combo.focus_set()
+            return None
 
         try:
             freq_hz = int(self.freq_var.get().strip())
@@ -437,41 +501,170 @@ class AcquisitionApp:
                 error=True,
             )
             self.freq_combo.focus_set()
-            return
+            return None
         if not 1 <= freq_hz <= MAX_FREQ_HZ:
             self._set_status(
                 f"Fréquence invalide : choisis entre 1 et {MAX_FREQ_HZ} Hz.",
                 error=True,
             )
             self.freq_combo.focus_set()
+            return None
+
+        return personne, classe, freq_hz
+
+    def _new_recorder(
+        self, personne: str, classe: Classe, freq_hz: int
+    ) -> CsvRecorder | None:
+        recorder: CsvRecorder | None = None
+        try:
+            recorder = CsvRecorder(DATA_DIR, personne, classe, freq_hz, DURATION_S)
+            recorder.start()
+        except (OSError, ValueError) as exc:
+            if recorder is not None:
+                recorder.abort()
+            self._set_status(f"Impossible de créer le fichier : {exc}", error=True)
+            return None
+        return recorder
+
+    def toggle_recording(self) -> None:
+        if self._recorder is not None:
+            self._stop_recording()
+        else:
+            self._start_recording()
+
+    def _start_recording(self) -> None:
+        if self._batch_active or self._recorder is not None:
+            return
+        inputs = self._validated_inputs()
+        if inputs is None:
             return
 
-        try:
-            recorder = CsvRecorder(
-                DATA_DIR,
-                personne,
-                Classe(self.classe_var.get()),
-                freq_hz,
-                DURATION_S,
-            )
-            path = recorder.start()
-        except (OSError, ValueError) as exc:
-            self._set_status(
-                f"Impossible de créer le fichier : {exc}", error=True
-            )
+        recorder = self._new_recorder(*inputs)
+        if recorder is None:
             return
 
         with self._lock:
             self._recorder = recorder
 
-        self.record_btn.configure(text="■ Arrêter")
-        self.prenom_entry.configure(state="disabled")
-        self.classe_combo.configure(state="disabled")
-        self.freq_combo.configure(state="disabled")
+        self._lock_recording_controls(batch=False)
+        self._reset_progress()
         self.record_info_var.set(f"0 / {recorder.target_samples} échantillons")
-        self._set_status(f"Enregistrement → {path}")
+        self._set_status(f"Enregistrement → {recorder.path}")
 
-    def _stop_recording(self, completed: bool = False) -> None:
+    # --------------------------------------------- Enregistrement complet
+    def toggle_batch_recording(self) -> None:
+        if self._batch_active:
+            self._cancel_batch()
+        else:
+            self._start_batch()
+
+    def _start_batch(self) -> None:
+        if self._batch_active or self._recorder is not None:
+            return
+        inputs = self._validated_inputs()
+        if inputs is None:
+            return
+
+        self._batch_personne, self._batch_classe, self._batch_freq_hz = inputs
+        self._batch_active = True
+        self._batch_done = 0
+        self._batch_pause_deadline = 0.0
+        self._lock_recording_controls(batch=True)
+        self._reset_progress()
+
+        target = max(1, round(self._batch_freq_hz * DURATION_S))
+        self.record_info_var.set(
+            f"Capture 1 / {BATCH_COUNT} — 0 / {target} échantillons"
+        )
+        self._set_status(
+            f"Enregistrement complet : {BATCH_COUNT} captures de "
+            f"{DURATION_S:g} s — capture 1 / {BATCH_COUNT}"
+        )
+        self._start_batch_capture()
+
+    def _start_batch_capture(self) -> None:
+        self._batch_after_id = None
+        if not self._batch_active:
+            return
+        if self._reader is None:
+            self._finish_batch("Connexion perdue : lot interrompu.", error=True)
+            return
+
+        recorder = self._new_recorder(
+            self._batch_personne, self._batch_classe, self._batch_freq_hz
+        )
+        if recorder is None:
+            detail = self.status_var.get()
+            self._finish_batch(detail, error=True)
+            return
+
+        with self._lock:
+            self._recorder = recorder
+
+        self._reset_progress()
+        self.record_info_var.set(
+            f"Capture {self._batch_done + 1} / {BATCH_COUNT} — "
+            f"0 / {recorder.target_samples} échantillons"
+        )
+        self._set_status(
+            f"Capture {self._batch_done + 1} / {BATCH_COUNT} → {recorder.path}"
+        )
+
+    def _schedule_batch_capture(self) -> None:
+        self._batch_pause_deadline = time.monotonic() + BATCH_PAUSE_S
+        self._tick_batch_pause()
+
+    def _tick_batch_pause(self) -> None:
+        self._batch_after_id = None
+        if not self._batch_active:
+            return
+        remaining = self._batch_pause_deadline - time.monotonic()
+        if remaining <= 0:
+            self._start_batch_capture()
+            return
+        self.record_info_var.set(
+            f"{self._batch_done} / {BATCH_COUNT} terminé — "
+            f"prochaine capture dans {remaining:.1f} s"
+        )
+        self._batch_after_id = self.root.after(100, self._tick_batch_pause)
+
+    def _cancel_batch_schedule(self) -> None:
+        if self._batch_after_id is not None:
+            self.root.after_cancel(self._batch_after_id)
+            self._batch_after_id = None
+
+    def _finish_batch(self, message: str, error: bool = False) -> None:
+        self._batch_active = False
+        self._cancel_batch_schedule()
+        if error:
+            self._reset_progress()
+        self._unlock_recording_controls()
+        self._set_status(message, error=error)
+
+    def _cancel_batch(self) -> None:
+        if not self._batch_active:
+            return
+        self._batch_active = False
+        self._cancel_batch_schedule()
+        with self._lock:
+            recorder, self._recorder = self._recorder, None
+        if recorder is not None:
+            # Une capture interrompue est incomplète : on ne la garde pas.
+            try:
+                recorder.abort()
+            except OSError:
+                pass
+        self._unlock_recording_controls()
+        self._reset_progress()
+        self.record_info_var.set(
+            f"{self._batch_done} / {BATCH_COUNT} captures terminées"
+        )
+        self._set_status(
+            f"Lot interrompu : {self._batch_done} / {BATCH_COUNT} "
+            "captures terminées."
+        )
+
+    def _stop_recording(self, completed: bool = False, timed_out: bool = False) -> None:
         with self._lock:
             recorder, self._recorder = self._recorder, None
         if recorder is None:
@@ -484,17 +677,29 @@ class AcquisitionApp:
             path = recorder.path
         else:
             write_error = None
-        self.record_btn.configure(text=f"● Enregistrer ({DURATION_S:g} s)")
-        self.prenom_entry.configure(state="normal")
-        self.classe_combo.configure(state="readonly")
-        self.freq_combo.configure(state="normal")
+
+        if self._batch_active:
+            self._after_batch_capture(recorder, path, write_error, completed)
+            return
+
+        self._unlock_recording_controls()
+        self.progress.configure(
+            value=min(1.0, recorder.sample_count / recorder.target_samples)
+        )
         self.record_info_var.set(
             f"{recorder.sample_count} / {recorder.target_samples} échantillons"
         )
         if write_error is not None:
             self._set_status(f"Écriture CSV impossible : {write_error}", error=True)
         elif path is not None:
-            if completed:
+            if timed_out:
+                self._set_status(
+                    f"Acquisition incomplète : {recorder.sample_count} / "
+                    f"{recorder.target_samples} échantillons reçus. "
+                    "Vérifie la connexion et la fréquence.",
+                    error=True,
+                )
+            elif completed:
                 self._set_status(
                     f"Terminé : {recorder.sample_count} échantillons → {path}"
                 )
@@ -503,9 +708,74 @@ class AcquisitionApp:
                     f"Enregistré : {recorder.sample_count} échantillons → {path}"
                 )
 
+    @staticmethod
+    def _discard_partial(path: Path | None) -> None:
+        """Supprime une capture de lot incomplète."""
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _after_batch_capture(
+        self,
+        recorder: CsvRecorder,
+        path: Path | None,
+        write_error: str | None,
+        completed: bool,
+    ) -> None:
+        if write_error is not None:
+            self._discard_partial(path)
+            self._reset_progress()
+            self.record_info_var.set(
+                f"{self._batch_done} / {BATCH_COUNT} captures terminées"
+            )
+            self._finish_batch(
+                f"Lot interrompu — écriture CSV impossible : {write_error}",
+                error=True,
+            )
+            return
+        if not completed:
+            self._discard_partial(path)
+            self._reset_progress()
+            self.record_info_var.set(
+                f"{self._batch_done} / {BATCH_COUNT} captures terminées"
+            )
+            self._finish_batch(
+                f"Lot interrompu — acquisition incomplète "
+                f"({recorder.sample_count} / {recorder.target_samples} "
+                "échantillons).",
+                error=True,
+            )
+            return
+
+        self._batch_done += 1
+        if self._batch_done >= BATCH_COUNT:
+            self.progress.configure(value=1.0)
+            self.record_info_var.set(
+                f"{self._batch_done} / {BATCH_COUNT} captures terminées"
+            )
+            self._finish_batch(
+                f"Enregistrement complet terminé : {self._batch_done} "
+                f"fichiers enregistrés dans {DATA_DIR}/."
+            )
+            return
+
+        self.record_info_var.set(
+            f"{self._batch_done} / {BATCH_COUNT} terminé — pause"
+        )
+        self.progress.configure(value=1.0)
+        self._set_status(
+            f"Capture {self._batch_done} / {BATCH_COUNT} enregistrée → {path}"
+        )
+        self._schedule_batch_capture()
+
     # -------------------------------------------------------------- Fermeture
     def on_close(self) -> None:
+        self._cancel_batch()
         self._stop_recording()
+        self._cancel_batch_schedule()
         reader, self._reader = self._reader, None
         if reader is not None:
             reader.stop()
